@@ -12,6 +12,7 @@ from safetensors.torch import load_file
 from huggingface_hub import snapshot_download
 from transformers import AutoTokenizer
 
+from ._generation import request_conditionals, text_chunks
 from .models.t3 import T3
 from .models.s3tokenizer import S3_SR
 from .models.s3gen import S3GEN_SR, S3Gen
@@ -136,11 +137,8 @@ class ChatterboxTurboTTS:
     def from_local(cls, ckpt_dir, device, nano=False) -> 'ChatterboxTurboTTS':
         ckpt_dir = Path(ckpt_dir)
 
-        # Always load to CPU first for non-CUDA devices to handle CUDA-saved models
-        if device in ["cpu", "mps"]:
-            map_location = torch.device('cpu')
-        else:
-            map_location = None
+        # Checkpoints may contain CUDA tensors from a different device.
+        map_location = torch.device("cpu")
 
         ve = VoiceEncoder()
         ve.load_state_dict(
@@ -191,7 +189,7 @@ class ChatterboxTurboTTS:
     @classmethod
     def from_pretrained(cls, device, nano=False) -> 'ChatterboxTurboTTS':
         # Check if MPS is available on macOS
-        if device == "mps" and not torch.backends.mps.is_available():
+        if torch.device(device).type == "mps" and not torch.backends.mps.is_available():
             if not torch.backends.mps.is_built():
                 print("MPS not available because the current PyTorch install was not built with MPS enabled.")
             else:
@@ -239,6 +237,11 @@ class ChatterboxTurboTTS:
         return wav
 
     def prepare_conditionals(self, wav_fpath, exaggeration=0.5, norm_loudness=True):
+        """Set the voice to use for future calls without a prompt."""
+        self.conds = self._build_conditionals(wav_fpath, exaggeration, norm_loudness)
+
+    @torch.inference_mode()
+    def _build_conditionals(self, wav_fpath, exaggeration, norm_loudness):
         ## Load and norm reference wav
         s3gen_ref_wav, _sr = librosa.load(wav_fpath, sr=S3GEN_SR)
 
@@ -253,6 +256,7 @@ class ChatterboxTurboTTS:
         s3gen_ref_dict = self.s3gen.embed_ref(s3gen_ref_wav, S3GEN_SR, device=self.device)
 
         # Speech cond prompt tokens
+        t3_cond_prompt_tokens = None
         if plen := self.t3.hp.speech_cond_prompt_len:
             s3_tokzr = self.s3gen.tokenizer
             t3_cond_prompt_tokens, _ = s3_tokzr.forward([ref_16k_wav[:self.ENC_COND_LEN]], max_len=plen)
@@ -267,7 +271,7 @@ class ChatterboxTurboTTS:
             cond_prompt_speech_tokens=t3_cond_prompt_tokens,
             emotion_adv=exaggeration * torch.ones(1, 1, 1),
         ).to(device=self.device)
-        self.conds = Conditionals(t3_cond, s3gen_ref_dict)
+        return Conditionals(t3_cond, s3gen_ref_dict)
 
     def generate(
         self,
@@ -283,20 +287,26 @@ class ChatterboxTurboTTS:
         norm_loudness=True,
     ):
         if audio_prompt_path:
-            self.prepare_conditionals(audio_prompt_path, exaggeration=exaggeration, norm_loudness=norm_loudness)
+            conds = self._build_conditionals(audio_prompt_path, exaggeration, norm_loudness)
         else:
-            assert self.conds is not None, "Please `prepare_conditionals` first or specify `audio_prompt_path`"
+            conds = request_conditionals(self.conds)
 
         if cfg_weight > 0.0 or exaggeration > 0.0 or min_p > 0.0:
             logger.warning(f"CFG, min_p and exaggeration are not supported by the {self.model_label} version and will be ignored.")
 
-        # Norm and tokenize text
-        text = punc_norm(text)
-        text_tokens = self.tokenizer(text, return_tensors="pt", padding=True, truncation=True)
-        text_tokens = text_tokens.input_ids.to(self.device)
+        def encode(chunk):
+            return self.tokenizer(punc_norm(chunk), return_tensors="pt", truncation=False).input_ids
 
+        chunks = text_chunks(text, encode, self.t3.hp.max_text_tokens)
+        audio = [
+            self._generate_chunk(tokens.to(self.device), conds, temperature, top_k, top_p, repetition_penalty)
+            for tokens in chunks
+        ]
+        return torch.cat(audio, dim=-1)
+
+    def _generate_chunk(self, text_tokens, conds, temperature, top_k, top_p, repetition_penalty):
         speech_tokens = self.t3.inference_turbo(
-            t3_cond=self.conds.t3,
+            t3_cond=conds.t3,
             text_tokens=text_tokens,
             temperature=temperature,
             top_k=top_k,
@@ -312,7 +322,7 @@ class ChatterboxTurboTTS:
 
         wav, _ = self.s3gen.inference(
             speech_tokens=speech_tokens,
-            ref_dict=self.conds.gen,
+            ref_dict=conds.gen,
             n_cfm_timesteps=2,
         )
         wav = wav.squeeze(0).detach().cpu().numpy()

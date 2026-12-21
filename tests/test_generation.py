@@ -108,3 +108,37 @@ def test_unbatched_guidance_with_default_limit(model, monkeypatch):
     monkeypatch.setattr(model.speech_head, "forward", project)
     result = model.inference(t3_cond=cond, text_tokens=torch.tensor([255, 42, 0]), do_sample=False)
     assert result.tolist() == [[8, 8]]
+
+
+def test_mlx_requires_mps(model):
+    with pytest.raises(ValueError, match="MPS"):
+        model.enable_mlx()
+    assert model._mlx_decoder is None
+
+
+@pytest.mark.skipif(not torch.backends.mps.is_available(), reason="requires Apple silicon")
+@pytest.mark.parametrize("batch", [1, 2])
+@torch.inference_mode()
+def test_mlx_matches_torch_with_cached_tokens(model, batch):
+    pytest.importorskip("mlx.core")
+    model.to("mps")
+    model.enable_mlx()
+    prompt = torch.randn(batch, 7, model.dim, device="mps")
+    session = model._mlx_decoder.start(prompt)
+    # Compare successive cached predictions against a full PyTorch forward.
+    embeds = prompt
+    for position in range(4):
+        if position:
+            token = torch.tensor([[position + 20]])
+            session.step(token, position)
+            x = model.speech_emb(token.to("mps")) + model.speech_pos_emb.get_fixed_embedding(position)
+            embeds = torch.cat([embeds, x.expand(batch, -1, -1)], dim=1)
+        hidden = model.tfmr(inputs_embeds=embeds, use_cache=False).last_hidden_state
+        expected = model.speech_head(hidden[:, -1]).cpu()
+        torch.testing.assert_close(session.logits, expected, atol=0.01, rtol=0.01)
+    # A new request must not inherit the previous cache.
+    torch.testing.assert_close(model._mlx_decoder.start(prompt).logits,
+                               model.speech_head(model.tfmr(inputs_embeds=prompt).last_hidden_state[:, -1]).cpu(),
+                               atol=0.01, rtol=0.01)
+    model.enable_mlx(False)
+    assert model._mlx_decoder is None

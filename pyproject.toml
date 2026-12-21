@@ -31,6 +31,9 @@ dependencies = [
     "omegaconf"
 ]
 
+[project.optional-dependencies]
+mlx = ["mlx==0.33.0; sys_platform == 'darwin' and platform_machine == 'arm64'"]
+
 [project.urls]
 Homepage = "https://github.com/resemble-ai/chatterbox"
 Repository = "https://github.com/resemble-ai/chatterbox"

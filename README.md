@@ -72,6 +72,31 @@ We developed and tested Chatterbox on Python 3.11 on Debian 11 OS; the versions 
 
 ## Usage
 
+### Faster generation on Apple silicon
+
+With Python 3.11 or later, install the optional MLX backend from this checkout with
+`python -m pip install -e '.[mlx]'`. Enable it once after loading the model.
+
+```python
+from chatterbox.mtl_tts import ChatterboxMultilingualTTS
+
+model = ChatterboxMultilingualTTS.from_local("path/to/mtlv3", device="mps", t3_model="v3")
+model.t3.enable_mlx()
+wav, text_tokens, speech_tokens = model.generate("Merhaba dünya!", language_id="tr")
+```
+
+MLX runs the English and multilingual Llama speech decoder. Turbo and Nano use a
+different architecture. Voice conditioning and waveform synthesis stay on PyTorch
+MPS. The decoder keeps an FP16 copy of the weights (about 1 GB extra) and samples
+on the CPU, so the same seed can produce different audio. Re-enable MLX after
+changing weights, or call `model.t3.enable_mlx(False)` to switch back to PyTorch.
+
+Run `python benchmarks/benchmark_mlx.py path/to/mtlv3` to compare both paths on
+your Mac. The benchmark reports speech tokens per second for T3 and for the
+complete waveform. It times warmup separately and excludes model loading,
+weight conversion and optional voice preparation from the median. Use
+`--text "Your text" --language en` to try another input.
+
 ##### Chatterbox-Turbo
 
 ```python
@@ -134,11 +159,11 @@ multilingual_model = ChatterboxMultilingualTTS.from_pretrained(device=device, t3
 # To use the legacy V2 multilingual checkpoint, omit t3_model or pass t3_model="v2".
 
 french_text = "Bonjour, comment ça va? Ceci est le modèle de synthèse vocale multilingue Chatterbox, il prend en charge 23 langues."
-wav_french = multilingual_model.generate(french_text, language_id="fr")
+wav_french, _, _ = multilingual_model.generate(french_text, language_id="fr")
 ta.save("test-french.wav", wav_french, multilingual_model.sr)
 
 chinese_text = "你好，今天天气真不错，希望你有一个愉快的周末。"
-wav_chinese = multilingual_model.generate(chinese_text, language_id="zh")
+wav_chinese, _, _ = multilingual_model.generate(chinese_text, language_id="zh")
 ta.save("test-chinese.wav", wav_chinese, multilingual_model.sr)
 
 # If you want to synthesize with a different voice, specify the audio prompt
@@ -146,6 +171,12 @@ AUDIO_PROMPT_PATH = "YOUR_FILE.wav"
 wav = model.generate(text, audio_prompt_path=AUDIO_PROMPT_PATH)
 ta.save("test-2.wav", wav, model.sr)
 ```
+When loading local multilingual weights, `ChatterboxMultilingualTTS.from_local(folder, device)` uses V2 if available and falls back to V3 if only V3 is present. An explicit `t3_model` always takes precedence. For offline Chinese synthesis, keep `Cangjie5_TC.json` next to the tokenizer JSON.
+
+A voice supplied through `generate(..., audio_prompt_path=...)` applies to that call only. To reuse a voice, call `model.prepare_conditionals(path)` before generating without a prompt.
+
+Long inputs are split into chunks of up to 300 characters, preferring sentence boundaries and respecting the model's text token limit. Each chunk is synthesized separately and joined in order. Blank text raises `ValueError`.
+
 See `example_tts.py`, `example_tts_turbo.py`, `example_tts_nano.py`, and `example_vc.py` for more examples.
 
 ## Supported Languages

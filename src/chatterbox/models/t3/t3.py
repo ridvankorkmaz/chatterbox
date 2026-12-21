@@ -83,7 +83,20 @@ class T3(nn.Module):
         # logit projection
         self.text_head = nn.Linear(self.cfg.hidden_size, hp.text_tokens_dict_size, bias=False)
         self.speech_head = nn.Linear(self.cfg.hidden_size, hp.speech_tokens_dict_size, bias=self.is_gpt)
-        self.compiled = False
+        self._mlx_decoder = None
+
+    def enable_mlx(self, enabled=True):
+        """Cache a snapshot of the current weights for Apple silicon inference."""
+        if not enabled:
+            self._mlx_decoder = None
+            return
+        if self.is_gpt or self.device.type != "mps":
+            raise ValueError("MLX requires the English or multilingual T3 model on MPS")
+        try:
+            from .inference.mlx_backend import MLXDecoder
+        except ImportError as exc:
+            raise ImportError("Install the optional 'mlx' dependency to enable MLX decoding") from exc
+        self._mlx_decoder = MLXDecoder(self)
 
     @property
     def device(self):
@@ -284,40 +297,6 @@ class T3(nn.Module):
             cfg_weight=cfg_weight,
         )
 
-        # In order to use the standard HF generate method, we need to extend some methods to inject our custom logic
-        # Note the llama-specific logic. Other tfmr types can be added later.
-
-        self.compiled = False
-
-        # TODO? synchronize the expensive compile function
-        # with self.compile_lock:
-        if not self.compiled:
-            patched_model = T3HuggingfaceBackend(
-                config=self.cfg,
-                llama=self.tfmr,
-                speech_enc=self.speech_emb,
-                speech_head=self.speech_head,
-            )
-            self.patched_model = patched_model
-            self.compiled = True
-
-        # # Run normal generate method, which calls our custom extended methods
-        # return self.patched_model.generate(
-        #     inputs=initial_speech_tokens,
-        #     decoder_cond=embeds,
-        #     bos_token_id=self.hp.start_speech_token,
-        #     eos_token_id=(self.hp.stop_speech_token if stop_on_eos else -1),
-        #     pad_token_id=self.hp.stop_speech_token,
-        #     max_new_tokens=max_new_tokens or self.hp.max_speech_tokens,
-        #     num_return_sequences=num_return_sequences,
-        #     temperature=temperature,
-        #     min_p=min_p,
-        #     length_penalty=length_penalty,
-        #     repetition_penalty=repetition_penalty,
-        #     do_sample=do_sample,
-        #     # cache_implementation=None if not self.compiled else "static",
-        # )
-
         device = embeds.device
 
         bos_token = torch.tensor([[self.hp.start_speech_token]], dtype=torch.long, device=device)
@@ -330,7 +309,8 @@ class T3(nn.Module):
         inputs_embeds = torch.cat([embeds, bos_embed], dim=1)
 
         # Track generated token ids; start with the BOS token.
-        generated_ids = bos_token.clone()
+        decoder = self._mlx_decoder
+        generated_ids = bos_token.cpu() if decoder is not None else bos_token.clone()
         predicted = []  # To store the predicted tokens
 
         # Instantiate the logits processors.
@@ -338,21 +318,18 @@ class T3(nn.Module):
         min_p_warper = MinPLogitsWarper(min_p=min_p)
         repetition_penalty_processor = RepetitionPenaltyLogitsProcessor(penalty=float(repetition_penalty))
 
-        # ---- Initial Forward Pass (no kv_cache yet) ----
-        output = self.patched_model(
-            inputs_embeds=inputs_embeds,
-            past_key_values=None,
-            use_cache=True,
-            output_attentions=False,
-            output_hidden_states=True,
-            return_dict=True,
-        )
-        # Initialize kv_cache with the full context.
-        past = output.past_key_values
-
-        # ---- Generation Loop using kv_cache ----
-        for i in tqdm(range(max_new_tokens), desc="Sampling", dynamic_ncols=True):
+        if decoder is not None:
+            session = decoder.start(inputs_embeds)
+            logits_step = session.logits
+        else:
+            backend = T3HuggingfaceBackend(
+                config=self.cfg, llama=self.tfmr, speech_enc=self.speech_emb, speech_head=self.speech_head,
+            )
+            output = backend(inputs_embeds=inputs_embeds)
+            past = output.past_key_values
             logits_step = output.logits[:, -1, :]
+
+        for i in tqdm(range(max_new_tokens), desc="Sampling", dynamic_ncols=True):
             logits = logits_step[:1]
             if cfg_weight > 0:
                 logits = logits + cfg_weight * (logits - logits_step[1:2])
@@ -377,6 +354,13 @@ class T3(nn.Module):
                 logger.info(f"✅ EOS token detected! Stopping generation at step {i+1}")
                 break
 
+            if i + 1 == max_new_tokens:
+                break
+            if decoder is not None:
+                session.step(next_token, i + 1)
+                logits_step = session.logits
+                continue
+
             # Get embedding for the new token.
             next_token_embed = self.speech_emb(next_token)
             next_token_embed = next_token_embed + self.speech_pos_emb.get_fixed_embedding(i + 1)
@@ -384,19 +368,19 @@ class T3(nn.Module):
             next_token_embed = next_token_embed.expand(embeds.size(0), -1, -1)
 
             # Forward pass with only the new token and the cached past.
-            output = self.patched_model(
+            output = backend(
                 inputs_embeds=next_token_embed,
                 past_key_values=past,
                 output_attentions=False,
                 output_hidden_states=True,
                 return_dict=True,
             )
-            # Update the kv_cache.
+            logits_step = output.logits[:, -1, :]
             past = output.past_key_values
 
         # Concatenate all predicted tokens along the sequence dimension.
         predicted_tokens = torch.cat(predicted, dim=1)  # shape: (B, num_tokens)
-        return predicted_tokens
+        return predicted_tokens.to(device)
 
     @torch.inference_mode()
     def inference_turbo(self, t3_cond, text_tokens, temperature=0.8, top_k=1000, top_p=0.95, repetition_penalty=1.2,

@@ -9,6 +9,7 @@ import torch.nn.functional as F
 from safetensors.torch import load_file as load_safetensors
 from huggingface_hub import snapshot_download
 
+from ._generation import request_conditionals, text_chunks
 from .models.t3 import T3
 from .models.t3.modules.t3_config import T3Config
 from .models.s3tokenizer import S3_SR, S3_TOKEN_RATE, drop_invalid_tokens
@@ -172,7 +173,7 @@ class ChatterboxMultilingualTTS:
         self.tokenizer = tokenizer
         self.device = device
         self.conds = conds
-        self.watermarker = perth.PerthImplicitWatermarker()
+        # self.watermarker = perth.PerthImplicitWatermarker() # rid1
 
     @classmethod
     def get_supported_languages(cls):
@@ -187,13 +188,15 @@ class ChatterboxMultilingualTTS:
         t3_model: str | None = None,
     ) -> 'ChatterboxMultilingualTTS':
         ckpt_dir = Path(ckpt_dir)
+        if (t3_model is None and not (ckpt_dir / DEFAULT_MULTILINGUAL_T3_MODEL).is_file()
+                and (ckpt_dir / MULTILINGUAL_T3_MODELS["v3"]).is_file()):
+            t3_model = "v3"
         t3_model = _resolve_multilingual_t3_model(t3_model)
+        if not (ckpt_dir / t3_model).is_file():
+            raise FileNotFoundError(ckpt_dir / t3_model)
 
-        # Always load to CPU first for non-CUDA devices to handle CUDA-saved models
-        if device in ["cpu", "mps"]:
-            map_location = torch.device('cpu')
-        else:
-            map_location = None
+        # Checkpoints may contain CUDA tensors from a different device.
+        map_location = torch.device("cpu")
 
         ve = VoiceEncoder()
         ve.load_state_dict(
@@ -231,7 +234,7 @@ class ChatterboxMultilingualTTS:
         t3_model: str | None = None,
     ) -> 'ChatterboxMultilingualTTS':
         # Check if MPS is available on macOS
-        if device == "mps" and not torch.backends.mps.is_available():
+        if torch.device(device).type == "mps" and not torch.backends.mps.is_available():
             if not torch.backends.mps.is_built():
                 print("MPS not available because the current PyTorch install was not built with MPS enabled.")
             else:
@@ -251,6 +254,11 @@ class ChatterboxMultilingualTTS:
         return cls.from_local(ckpt_dir, device, t3_model=t3_model)
     
     def prepare_conditionals(self, wav_fpath, exaggeration=0.5):
+        """Set the voice to use for future calls without a prompt."""
+        self.conds = self._build_conditionals(wav_fpath, exaggeration)
+
+    @torch.inference_mode()
+    def _build_conditionals(self, wav_fpath, exaggeration):
         ## Load reference wav
         s3gen_ref_wav, _sr = librosa.load(wav_fpath, sr=S3GEN_SR)
 
@@ -275,7 +283,7 @@ class ChatterboxMultilingualTTS:
             cond_prompt_speech_tokens=t3_cond_prompt_tokens,
             emotion_adv=exaggeration * torch.ones(1, 1, 1),
         ).to(device=self.device)
-        self.conds = Conditionals(t3_cond, s3gen_ref_dict)
+        return Conditionals(t3_cond, s3gen_ref_dict)
 
     def generate(
         self,
@@ -289,6 +297,7 @@ class ChatterboxMultilingualTTS:
         min_p=0.05,
         top_p=1.0,
     ):
+        """Return audio and total text and speech token counts across all chunks."""
         # Validate language_id
         if language_id and language_id.lower() not in SUPPORTED_LANGUAGES:
             supported_langs = ", ".join(SUPPORTED_LANGUAGES.keys())
@@ -298,24 +307,28 @@ class ChatterboxMultilingualTTS:
             )
         
         if audio_prompt_path:
-            self.prepare_conditionals(audio_prompt_path, exaggeration=exaggeration)
+            conds = self._build_conditionals(audio_prompt_path, exaggeration)
         else:
-            assert self.conds is not None, "Please `prepare_conditionals` first or specify `audio_prompt_path`"
+            conds = request_conditionals(self.conds, exaggeration)
 
-        # Update exaggeration if needed
-        if float(exaggeration) != float(self.conds.t3.emotion_adv[0, 0, 0].item()):
-            _cond: T3Cond = self.conds.t3
-            self.conds.t3 = T3Cond(
-                speaker_emb=_cond.speaker_emb,
-                cond_prompt_speech_tokens=_cond.cond_prompt_speech_tokens,
-                emotion_adv=exaggeration * torch.ones(1, 1, 1),
-            ).to(device=self.device)
+        def encode(chunk):
+            return self.tokenizer.text_to_tokens(
+                punc_norm(chunk), language_id=language_id.lower() if language_id else None
+            )
 
-        # Norm and tokenize text
-        text = punc_norm(text)
-        text_tokens = self.tokenizer.text_to_tokens(text, language_id=language_id.lower() if language_id else None).to(self.device)
-        text_tokens = torch.cat([text_tokens, text_tokens], dim=0)  # Need two seqs for CFG
+        audio = []
+        total_text_tokens = total_speech_tokens = 0
+        for tokens in text_chunks(text, encode, self.t3.hp.max_text_tokens):
+            wav, num_text_tokens, num_speech_tokens = self._generate_chunk(
+                tokens.to(self.device), conds, temperature=temperature, cfg_weight=cfg_weight,
+                repetition_penalty=repetition_penalty, min_p=min_p, top_p=top_p,
+            )
+            audio.append(wav)
+            total_text_tokens += num_text_tokens
+            total_speech_tokens += num_speech_tokens
+        return torch.cat(audio, dim=-1), total_text_tokens, total_speech_tokens
 
+    def _generate_chunk(self, text_tokens, conds, **sampling):
         sot = self.t3.hp.start_text_token
         eot = self.t3.hp.stop_text_token
         text_tokens = F.pad(text_tokens, (1, 0), value=sot)
@@ -323,14 +336,10 @@ class ChatterboxMultilingualTTS:
 
         with torch.inference_mode():
             speech_tokens = self.t3.inference(
-                t3_cond=self.conds.t3,
+                t3_cond=conds.t3,
                 text_tokens=text_tokens,
                 max_new_tokens=1000,  # TODO: use the value in config
-                temperature=temperature,
-                cfg_weight=cfg_weight,
-                repetition_penalty=repetition_penalty,
-                min_p=min_p,
-                top_p=top_p,
+                **sampling,
             )
             # Extract only the conditional batch.
             speech_tokens = speech_tokens[0]
@@ -341,7 +350,7 @@ class ChatterboxMultilingualTTS:
 
             wav, _ = self.s3gen.inference(
                 speech_tokens=speech_tokens,
-                ref_dict=self.conds.gen,
+                ref_dict=conds.gen,
             )
             wav = wav.squeeze(0).detach().cpu().numpy()
 
@@ -351,5 +360,8 @@ class ChatterboxMultilingualTTS:
             st_len = max(1, n_tokens - 1)
             wav = wav[: st_len * (S3GEN_SR // S3_TOKEN_RATE)]
 
-            watermarked_wav = self.watermarker.apply_watermark(wav, sample_rate=self.sr)
-        return torch.from_numpy(watermarked_wav).unsqueeze(0)
+            # watermarked_wav = self.watermarker.apply_watermark(wav, sample_rate=self.sr) # rid1
+        num_text_tokens = text_tokens.shape[-1] # rid1
+        num_speech_tokens = len(speech_tokens) # rid1
+        # return torch.from_numpy(watermarked_wav).unsqueeze(0) # rid1
+        return torch.from_numpy(wav).unsqueeze(0), num_text_tokens, num_speech_tokens # rid1
