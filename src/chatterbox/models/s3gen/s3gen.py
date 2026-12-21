@@ -159,8 +159,10 @@ class S3Token2Mel(torch.nn.Module):
             logging.warning(
                 "Reference mel length is not equal to 2 * reference token length.\n"
             )
-            ref_speech_tokens = ref_speech_tokens[:, :ref_mels_24.shape[1] // 2]
-            ref_speech_token_lens[0] = ref_speech_tokens.shape[1]
+            paired_tokens = min(ref_speech_tokens.size(1), ref_mels_24.size(1) // 2)
+            ref_speech_tokens = ref_speech_tokens[:, :paired_tokens]
+            ref_mels_24 = ref_mels_24[:, :2 * paired_tokens]
+            ref_speech_token_lens = ref_speech_token_lens.clamp_max(paired_tokens)
 
         return dict(
             prompt_token=ref_speech_tokens.to(device),

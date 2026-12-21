@@ -89,6 +89,15 @@ class T3(nn.Module):
     def device(self):
         return self.speech_head.weight.device
 
+    def _mask_speech_logits(self, logits, *, first_step):
+        # S3 codes precede BOS. The only other legal prediction is EOS,
+        # and the decoder needs at least one speech code before it can stop.
+        logits[:, self.hp.start_speech_token] = -torch.inf
+        logits[:, self.hp.stop_speech_token + 1:] = -torch.inf
+        if first_step:
+            logits[:, self.hp.stop_speech_token] = -torch.inf
+        return logits
+
     def prepare_conditioning(self, t3_cond: T3Cond):
         """
         Token cond data needs to be embedded, so that needs to be here instead of in `T3CondEnc`.
@@ -251,12 +260,21 @@ class T3(nn.Module):
         """
         # Validate / sanitize inputs
         assert prepend_prompt_speech_tokens is None, "not implemented"
-        _ensure_BOT_EOT(text_tokens, self.hp)
         text_tokens = torch.atleast_2d(text_tokens).to(dtype=torch.long, device=self.device)
+        _ensure_BOT_EOT(text_tokens, self.hp)
+        if cfg_weight > 0 and text_tokens.size(0) == 1:
+            text_tokens = text_tokens.expand(2, -1)
+        if max_new_tokens is None:
+            max_new_tokens = self.hp.max_speech_tokens
+        if max_new_tokens < 1 or temperature < 0:
+            raise ValueError("max_new_tokens must be positive and temperature nonnegative")
 
         # Default initial speech to a single start-of-speech token
         if initial_speech_tokens is None:
             initial_speech_tokens = self.hp.start_speech_token * torch.ones_like(text_tokens[:, :1])
+        else:
+            initial_speech_tokens = torch.atleast_2d(initial_speech_tokens).to(text_tokens)
+            initial_speech_tokens = initial_speech_tokens.expand(text_tokens.size(0), -1)
 
         # Prepare custom input embeds
         embeds, len_cond = self.prepare_input_embeds(
@@ -306,8 +324,7 @@ class T3(nn.Module):
         bos_embed = self.speech_emb(bos_token)  # shape: (B, 1, embed_dim)
         bos_embed = bos_embed + self.speech_pos_emb.get_fixed_embedding(0)
 
-        # batch_size=2 for CFG
-        bos_embed = torch.cat([bos_embed, bos_embed])
+        bos_embed = bos_embed.expand(embeds.size(0), -1, -1)
 
         # Combine condition and BOS token for the initial input
         inputs_embeds = torch.cat([embeds, bos_embed], dim=1)
@@ -319,7 +336,6 @@ class T3(nn.Module):
         # Instantiate the logits processors.
         top_p_warper = TopPLogitsWarper(top_p=top_p)
         min_p_warper = MinPLogitsWarper(min_p=min_p)
-        top_p_warper = TopPLogitsWarper(top_p=top_p)
         repetition_penalty_processor = RepetitionPenaltyLogitsProcessor(penalty=float(repetition_penalty))
 
         # ---- Initial Forward Pass (no kv_cache yet) ----
@@ -337,27 +353,21 @@ class T3(nn.Module):
         # ---- Generation Loop using kv_cache ----
         for i in tqdm(range(max_new_tokens), desc="Sampling", dynamic_ncols=True):
             logits_step = output.logits[:, -1, :]
-            # CFG combine  → (1, V)
-            cond   = logits_step[0:1, :]
-            uncond = logits_step[1:2, :]
-            cfg = torch.as_tensor(cfg_weight, device=cond.device, dtype=cond.dtype)
-            logits = cond + cfg * (cond - uncond)
-            
+            logits = logits_step[:1]
+            if cfg_weight > 0:
+                logits = logits + cfg_weight * (logits - logits_step[1:2])
+            logits = self._mask_speech_logits(logits, first_step=(i == 0))
+
             # Apply repetition penalty
             ids_for_proc = generated_ids[:1, ...]   # batch = 1
             logits = repetition_penalty_processor(ids_for_proc, logits)  # expects (B,V)
             
-            # Apply temperature scaling.
-            if temperature != 1.0:
-                logits = logits / temperature
-                
-            # Apply min_p and top_p filtering
-            logits = min_p_warper(ids_for_proc, logits)
-            logits = top_p_warper(ids_for_proc, logits)
-
-            # Convert logits to probabilities and sample the next token.
-            probs = torch.softmax(logits, dim=-1)
-            next_token = torch.multinomial(probs, num_samples=1)  # shape: (B, 1)
+            if temperature == 0 or not do_sample:
+                next_token = logits.argmax(dim=-1, keepdim=True)
+            else:
+                logits = min_p_warper(ids_for_proc, logits / temperature)
+                logits = top_p_warper(ids_for_proc, logits)
+                next_token = torch.multinomial(torch.softmax(logits, dim=-1), num_samples=1)
 
             predicted.append(next_token)
             generated_ids = torch.cat([generated_ids, next_token], dim=1)
@@ -371,8 +381,7 @@ class T3(nn.Module):
             next_token_embed = self.speech_emb(next_token)
             next_token_embed = next_token_embed + self.speech_pos_emb.get_fixed_embedding(i + 1)
 
-            #  For CFG
-            next_token_embed = torch.cat([next_token_embed, next_token_embed])
+            next_token_embed = next_token_embed.expand(embeds.size(0), -1, -1)
 
             # Forward pass with only the new token and the cached past.
             output = self.patched_model(
@@ -393,6 +402,8 @@ class T3(nn.Module):
     def inference_turbo(self, t3_cond, text_tokens, temperature=0.8, top_k=1000, top_p=0.95, repetition_penalty=1.2,
                         max_gen_len=1000):
 
+        if max_gen_len < 1 or temperature < 0:
+            raise ValueError("max_gen_len must be positive and temperature nonnegative")
         logits_processors = LogitsProcessorList()
         if temperature > 0 and temperature != 1.0:
             logits_processors.append(TemperatureLogitsWarper(temperature))
@@ -413,56 +424,27 @@ class T3(nn.Module):
         )
 
         generated_speech_tokens = []
-
-        llm_outputs = self.tfmr(
-            inputs_embeds=embeds,
-            use_cache=True
-        )
-
-        hidden_states = llm_outputs[0]
-        past_key_values = llm_outputs.past_key_values
-
-        speech_hidden = hidden_states[:, -1:]
-        speech_logits = self.speech_head(speech_hidden)
-
-        processed_logits = logits_processors(speech_start_token, speech_logits[:, -1, :])
-        probs = F.softmax(processed_logits, dim=-1)
-        next_speech_token = torch.multinomial(probs, num_samples=1)
-
-        generated_speech_tokens.append(next_speech_token)
-        current_speech_token = next_speech_token
-
-        for _ in tqdm(range(max_gen_len)):
-            current_speech_embed = self.speech_emb(current_speech_token)
-
+        past_key_values = None
+        input_ids = speech_start_token
+        for step in tqdm(range(max_gen_len)):
             llm_outputs = self.tfmr(
-                inputs_embeds=current_speech_embed,
+                inputs_embeds=embeds,
                 past_key_values=past_key_values,
-                use_cache=True
+                use_cache=True,
             )
-
-            hidden_states = llm_outputs[0]
             past_key_values = llm_outputs.past_key_values
-            speech_logits = self.speech_head(hidden_states)
+            logits = self.speech_head(llm_outputs[0][:, -1:])
+            logits = self._mask_speech_logits(logits[:, -1, :], first_step=(step == 0))
+            logits = logits_processors(input_ids, logits)
+            if temperature == 0:
+                next_token = logits.argmax(dim=-1, keepdim=True)
+            else:
+                next_token = torch.multinomial(F.softmax(logits, dim=-1), num_samples=1)
 
+            if torch.all(next_token == self.hp.stop_speech_token):
+                break
+            generated_speech_tokens.append(next_token)
             input_ids = torch.cat(generated_speech_tokens, dim=1)
-            processed_logits = logits_processors(input_ids, speech_logits[:, -1, :])
-            if torch.all(processed_logits == -float("inf")):
-                print("Warning: All logits are -inf")
-                break
+            embeds = self.speech_emb(next_token)
 
-            probs = F.softmax(processed_logits, dim=-1)
-            next_speech_token = torch.multinomial(probs, num_samples=1)
-
-            generated_speech_tokens.append(next_speech_token)
-            current_speech_token = next_speech_token
-            if torch.all(next_speech_token == self.hp.stop_speech_token):
-                break
-
-        all_tokens = torch.cat(generated_speech_tokens, dim=1)
-
-        # Remove EOS token if present
-        if all_tokens.size(1) > 0 and all_tokens[0, -1] == self.hp.stop_speech_token:
-            all_tokens = all_tokens[:, :-1]
-
-        return all_tokens
+        return torch.cat(generated_speech_tokens, dim=1)
