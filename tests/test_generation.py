@@ -123,7 +123,8 @@ def test_mlx_matches_torch_with_cached_tokens(model, batch):
     pytest.importorskip("mlx.core")
     model.to("mps")
     model.enable_mlx()
-    prompt = torch.randn(batch, 7, model.dim, device="mps")
+    # Cross the 256-position cache allocation boundary for the guided case.
+    prompt = torch.randn(batch, 255 if batch == 2 else 7, model.dim, device="mps")
     session = model._mlx_decoder.start(prompt)
     # Compare successive cached predictions against a full PyTorch forward.
     embeds = prompt
@@ -142,3 +143,27 @@ def test_mlx_matches_torch_with_cached_tokens(model, batch):
                                atol=0.01, rtol=0.01)
     model.enable_mlx(False)
     assert model._mlx_decoder is None
+
+
+@pytest.mark.skipif(not torch.backends.mps.is_available(), reason="requires Apple silicon")
+@pytest.mark.parametrize("temperature", [0, 0.8])
+def test_mlx_sampling_controls_and_eos(model, temperature):
+    mx = pytest.importorskip("mlx.core")
+    from chatterbox.models.t3.inference.mlx_backend import MLXSession
+
+    session = MLXSession.__new__(MLXSession)
+
+    def set_scores(step):
+        scores = torch.full((2, 8194), -100.0)
+        scores[:, 8193] = 500.0
+        scores[:, 6561] = 500.0
+        scores[:, 6562] = 200.0 if step != 1 else -100.0
+        scores[0, 4], scores[1, 4] = 95.0, 150.0
+        scores[:, 7], scores[:, 8] = 90.0, 80.0
+        session.scores = mx.array(scores.numpy())
+
+    set_scores(0)
+    session.step = lambda token, position: set_scores(position)
+    # Guidance suppresses 4, then repetition penalty moves 7 below 8.
+    result = session.generate(model.hp, 5, 0.5, 1.2, temperature, 0.05)
+    assert result.tolist() == [[7, 8, 6562]]

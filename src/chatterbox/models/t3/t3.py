@@ -320,6 +320,11 @@ class T3(nn.Module):
 
         if decoder is not None:
             session = decoder.start(inputs_embeds)
+            if top_p == 1.0:
+                return session.generate(
+                    self.hp, max_new_tokens, cfg_weight, float(repetition_penalty),
+                    temperature if do_sample else 0, min_p,
+                ).to(device)
             logits_step = session.logits
         else:
             backend = T3HuggingfaceBackend(

@@ -191,6 +191,7 @@ class CausalConditionalCFM(ConditionalCFM):
         super().__init__(in_channels, cfm_params, n_spks, spk_emb_dim, estimator)
         # TODO: BAD BAD IDEA - IT'LL MESS UP DISTILLATION - SETTING TO NONE
         self.rand_noise = None
+        self.mlx_flow = None
 
     @torch.inference_mode()
     def forward(self, mu, mask, n_timesteps, temperature=1.0, spks=None, cond=None, noised_mels=None, meanflow=False):
@@ -229,6 +230,11 @@ class CausalConditionalCFM(ConditionalCFM):
         #   change the conditional logic here if we want to use CFG inference with a meanflow model.
         if meanflow:
             return self.basic_euler(z, t_span=t_span, mu=mu, mask=mask, spks=spks, cond=cond), None
+
+        if self.mlx_flow is not None and B == 1 and mask.all().item():
+            return self.mlx_flow.solve(
+                self.estimator, z, t_span, mu, spks, cond, self.inference_cfg_rate
+            ), None
 
         return self.solve_euler(z, t_span=t_span, mu=mu, mask=mask, spks=spks, cond=cond, meanflow=meanflow), None
 

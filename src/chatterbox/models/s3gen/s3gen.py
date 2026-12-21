@@ -115,6 +115,20 @@ class S3Token2Mel(torch.nn.Module):
         params = self.flow.parameters()
         return next(params).dtype
 
+    def enable_mlx(self, enabled=True):
+        """Use MLX for the full-resolution, full-step flow solver on Apple silicon."""
+        decoder = self.flow.decoder
+        if not enabled:
+            decoder.mlx_flow = None
+            return
+        if self.meanflow or self.device.type != "mps":
+            raise ValueError("MLX flow requires English or multilingual S3Gen on MPS")
+        try:
+            from .mlx_flow import MLXFlow
+        except ImportError as exc:
+            raise ImportError("Install the optional 'mlx' dependency to enable MLX flow") from exc
+        decoder.mlx_flow = MLXFlow(decoder.estimator)
+
     def embed_ref(
         self,
         ref_wav: torch.Tensor,

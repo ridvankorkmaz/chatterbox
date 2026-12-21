@@ -37,7 +37,7 @@ def measure(model, args):
         raise RuntimeError("Synthesis returned invalid or silent audio")
     print(f"  {count} tokens, {wav.shape[-1] / model.sr:.2f}s audio in {elapsed:.2f}s, "
           f"T3 {count / t3_seconds:.1f} tok/s, full {count / elapsed:.1f} tok/s")
-    return count / elapsed
+    return count / elapsed, wav
 
 
 def main():
@@ -58,16 +58,24 @@ def main():
         model.prepare_conditionals(args.prompt)
 
     rates = []
-    for label in ("PyTorch MPS", "MLX + MPS"):
-        if label == "MLX + MPS":
+    for label, enable in (("PyTorch MPS", None), ("MLX T3", model.t3.enable_mlx),
+                          ("MLX T3 + S3Gen", model.s3gen.enable_mlx)):
+        if enable:
             start = perf_counter()
-            model.t3.enable_mlx()
-            print(f"MLX conversion {perf_counter() - start:.2f}s")
+            enable()
+            print(f"{label} conversion {perf_counter() - start:.2f}s")
         print(f"{label} warmup")
         measure(model, args)
         print(f"{label} timed runs")
-        rates.append(median(measure(model, args) for _ in range(args.runs)))
-    print(f"Median end-to-end {rates[0]:.1f} -> {rates[1]:.1f} tok/s ({rates[1]/rates[0]:.2f}x)")
+        runs = [measure(model, args) for _ in range(args.runs)]
+        rates.append(median(rate for rate, _ in runs))
+        if label == "MLX T3":
+            reference = runs[-1][1].double()
+    output = runs[-1][1].double()
+    if reference.shape == output.shape:
+        snr = 20 * torch.log10(reference.norm() / (reference - output).norm())
+        print(f"Seeded waveform SNR with MLX T3 held fixed: {snr:.1f} dB")
+    print("Median end-to-end " + " -> ".join(f"{rate:.1f}" for rate in rates) + " tok/s")
 
 
 if __name__ == "__main__":

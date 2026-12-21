@@ -82,16 +82,21 @@ from chatterbox.mtl_tts import ChatterboxMultilingualTTS
 
 model = ChatterboxMultilingualTTS.from_local("path/to/mtlv3", device="mps", t3_model="v3")
 model.t3.enable_mlx()
+model.s3gen.enable_mlx()
 wav, text_tokens, speech_tokens = model.generate("Merhaba dünya!", language_id="tr")
 ```
 
-MLX runs the English and multilingual Llama speech decoder. Turbo and Nano use a
-different architecture. Voice conditioning and waveform synthesis stay on PyTorch
-MPS. The decoder keeps an FP16 copy of the weights (about 1 GB extra) and samples
-on the CPU, so the same seed can produce different audio. Re-enable MLX after
-changing weights, or call `model.t3.enable_mlx(False)` to switch back to PyTorch.
+The English and multilingual models can use MLX for either or both stages.
+Turbo and Nano use a different architecture. T3 keeps an FP16 copy of its
+weights and runs sampling on Metal for `top_p=1`. Other top-p settings retain
+the CPU sampler. S3Gen uses FP32 for its flow solver, retaining all ten default
+steps, the full reference and both guidance branches. Voice conditioning and
+the final vocoder stay on PyTorch MPS. Both snapshots together use about 1.4 GB
+of extra memory. The same seed can produce different audio across backends.
+Re-enable each backend after changing weights, or pass `False` to either
+`enable_mlx` method to switch that stage back to PyTorch.
 
-Run `python benchmarks/benchmark_mlx.py path/to/mtlv3` to compare both paths on
+Run `python benchmarks/benchmark_mlx.py path/to/mtlv3` to compare all three configurations on
 your Mac. The benchmark reports speech tokens per second for T3 and for the
 complete waveform. It times warmup separately and excludes model loading,
 weight conversion and optional voice preparation from the median. Use
