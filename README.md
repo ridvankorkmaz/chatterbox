@@ -91,7 +91,7 @@ Turbo and Nano use a different architecture. T3 keeps an FP16 copy of its
 weights and runs sampling on Metal for `top_p=1`. Other top-p settings retain
 the CPU sampler. S3Gen uses FP32 for its flow solver, retaining all ten default
 steps, the full reference and both guidance branches. Voice conditioning and
-the final vocoder stay on PyTorch MPS. Both snapshots together use about 1.4 GB
+the vocoder convolutions stay on PyTorch MPS. Both snapshots together use about 1.4 GB
 of extra memory. The same seed can produce different audio across backends.
 Re-enable each backend after changing weights, or pass `False` to either
 `enable_mlx` method to switch that stage back to PyTorch.
@@ -101,6 +101,51 @@ your Mac. The benchmark reports speech tokens per second for T3 and for the
 complete waveform. It times warmup separately and excludes model loading,
 weight conversion and optional voice preparation from the median. Use
 `--text "Your text" --language en` to try another input.
+
+#### Audiobook batches
+
+With both MLX stages enabled as above, group similarly sized passages that
+share a voice and language. Start with four passages at a time. Process the
+returned audio before requesting the next group to keep memory bounded.
+
+```python
+passages = ["Merhaba dünya!", "Nasılsın?", "Ben iyiyim.", "Görüşürüz."]
+results = model.generate_batch(passages, language_id="tr", batch_size=4)
+for wav, text_tokens, speech_tokens in results:
+    print(wav.shape, text_tokens, speech_tokens)
+```
+
+The result list follows input order. T3 decodes up to twelve passages together
+and stops each independently. MLX S3Gen groups the resulting speech sequences
+by length and runs the encoder and full ten-step FP32 flow solver in pairs.
+It processes long sequences individually to limit attention memory and runs
+the vocoder at each passage's own length. Set `parallel_s3gen=False` to batch
+only T3. Sampling consumes random numbers in a different order, so a fixed
+seed may produce different readings. Without MLX T3 or with `top_p` below 1,
+requests run sequentially.
+
+On MPS, the encoder and vocoder reuse a smaller set of padded lengths.
+Masking and trimming keep padding out of the audio. The vocoder runs its
+small Fourier transforms on CPU at the actual signal length. Enabling MLX
+S3Gen also caps the **process-wide** MLX unused buffer cache at 1 GiB,
+preserving any smaller limit. Disabling the backend leaves that limit in
+place. This cap excludes live weights, activations and MPS allocations.
+
+To measure total speech tokens per second and process memory across repeated
+passes, install `psutil` and put one passage per line in a UTF-8 file.
+For a sweep with no partial batches, use a multiple of 24 passages.
+
+```sh
+python benchmarks/benchmark_audiobook.py path/to/mtlv3 passages.txt --language tr --batch-size 4 6 8 12 --runs 2
+```
+
+Use `--prompt voice.wav` to prepare one reference or `--serial-s3gen` to
+compare with batched T3 alone. Timing includes tokenization and waveform
+generation. It excludes warmup, loading, reference preparation and file I/O.
+The benchmark samples memory during synthesis every 100 ms. By default, it
+requests an interruption at a process footprint of 16 GiB or below 3 GiB
+available system memory. Adjust these with `--stop-gib` and `--reserve-gib`.
+These checks are specific to the benchmark and cannot prevent every OOM.
 
 ##### Chatterbox-Turbo
 

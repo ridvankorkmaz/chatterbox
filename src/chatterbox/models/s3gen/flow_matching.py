@@ -231,9 +231,10 @@ class CausalConditionalCFM(ConditionalCFM):
         if meanflow:
             return self.basic_euler(z, t_span=t_span, mu=mu, mask=mask, spks=spks, cond=cond), None
 
-        if self.mlx_flow is not None and B == 1 and mask.all().item():
+        if self.mlx_flow is not None and (B > 1 or mask.all().item()):
             return self.mlx_flow.solve(
-                self.estimator, z, t_span, mu, spks, cond, self.inference_cfg_rate
+                self.estimator, z, t_span, mu, spks, cond, self.inference_cfg_rate,
+                mask=mask if B > 1 else None,
             ), None
 
         return self.solve_euler(z, t_span=t_span, mu=mu, mask=mask, spks=spks, cond=cond, meanflow=meanflow), None

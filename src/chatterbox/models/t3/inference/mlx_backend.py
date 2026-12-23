@@ -27,6 +27,12 @@ class MLXDecoder:
         self.tokens = _array(t3.speech_emb.weight)
         self.positions = _array(t3.speech_pos_emb.emb.weight)
         mx.eval(self.freqs, self.norm, self.head, self.tokens, self.positions)
+        # Build variable-length prompts on CPU so MPS does not retain a
+        # separate embedding graph for every text length in an audiobook.
+        self.text = t3.text_emb.weight.detach().cpu()
+        self.text_pos = t3.text_pos_emb.emb.weight.detach().cpu()
+        self.bos = (t3.speech_emb.weight[t3.hp.start_speech_token].detach().cpu()
+                    + t3.speech_pos_emb.emb.weight[0].detach().cpu())
         self.layers = []
         for layer in t3.tfmr.layers:
             attn, mlp = layer.self_attn, layer.mlp
@@ -42,14 +48,34 @@ class MLXDecoder:
             mx.eval(*weights)
             self.layers.append(weights)
 
+    def prompt(self, conditioning, texts, cfg_weight):
+        """Left-pad complete prompts so the last position always predicts speech."""
+        conditioning = conditioning.cpu()[0]
+        width = max(t.numel() for t in texts)
+        prompts, padding = [], []
+        for tokens in texts:
+            ids = tokens.cpu().flatten().long()
+            positions = self.text_pos[:len(ids)]
+            branches = [self.text[ids] + positions]
+            if cfg_weight > 0:
+                branches.append(positions)
+            for branch in branches:
+                # Same initial speech token and extra BOS as T3.inference.
+                row = torch.cat((conditioning, branch, self.bos.expand(2, -1)))
+                pad = width - len(ids)
+                prompts.append(torch.nn.functional.pad(row, (0, 0, pad, 0)))
+                padding.append(pad)
+        return MLXSession(self, torch.stack(prompts), padding if any(padding) else None)
+
     def start(self, embeds):
         return MLXSession(self, embeds)
 
 
 class MLXSession:
-    """One utterance's autoregressive state, including both guidance branches."""
+    """Request-local autoregressive state, including both guidance branches."""
 
-    def __init__(self, decoder, embeds):
+    def __init__(self, decoder, embeds, padding=None):
+        self.padding = mx.array(padding) if padding is not None else None
         self.decoder = decoder
         self.batch = embeds.size(0)
         self.offset = 0
@@ -81,21 +107,33 @@ class MLXSession:
         if torch.is_tensor(token):
             token = token.item()
         x = d.tokens[token] + d.positions[position]
-        self.scores = self._forward(mx.broadcast_to(x, (self.batch, 1, x.size)))
+        x = x.reshape(-1, 1, d.tokens.shape[1])
+        self.scores = self._forward(mx.broadcast_to(x, (self.batch, 1, x.shape[-1])))
 
     def _forward(self, x):
         d = self.decoder
         batch, length, width = x.shape
+        offset = self.offset
+        mask = "causal" if length > 1 else None
+        if self.padding is not None:
+            offset = self.offset - self.padding
+            keys = mx.arange(self.offset + length)
+            mask = keys[None, None, None, :] >= self.padding[:, None, None, None]
+            if length > 1:
+                # Prefill. Keep the diagonal even for discarded padding queries
+                # so softmax always has at least one finite input.
+                queries = keys[:, None]
+                mask = (mask & (keys <= queries)) | (keys == queries)
         for i, (norm, qkv, out, post_norm, gate_up, down) in enumerate(d.layers):
             h = mx.fast.rms_norm(x, norm, d.eps) @ qkv.T
             h = h.reshape(batch, length, -1, d.head_dim).transpose(0, 2, 1, 3)
             qk, v = mx.split(h, [h.shape[1] * 2 // 3], axis=1)
             qk = mx.fast.rope(qk, d.head_dim, traditional=False, base=None,
-                              scale=1.0, offset=self.offset, freqs=d.freqs)
+                              scale=1.0, offset=offset, freqs=d.freqs)
             q, k = mx.split(qk, 2, axis=1)
             k, v = self._append_kv(i, k, v)
             h = mx.fast.scaled_dot_product_attention(
-                q, k, v, scale=d.head_dim ** -0.5, mask="causal" if length > 1 else None,
+                q, k, v, scale=d.head_dim ** -0.5, mask=mask,
             )
             x = x + h.transpose(0, 2, 1, 3).reshape(batch, length, width) @ out.T
             h = mx.fast.rms_norm(x, post_norm, d.eps) @ gate_up.T
@@ -107,14 +145,19 @@ class MLXSession:
         return logits.astype(mx.float32)
 
     def generate(self, hp, limit, cfg_weight, penalty, temperature, min_p):
-        """Overlap next-step execution with the CPU end-of-speech check."""
+        rows = self.generate_many(hp, limit, cfg_weight, penalty, temperature, min_p)
+        return rows[0].unsqueeze(0)
+
+    def generate_many(self, hp, limit, cfg_weight, penalty, temperature, min_p):
+        """Overlap next-step execution with independent CPU end-of-speech checks."""
         ids = mx.arange(self.scores.shape[-1])
         seen = mx.zeros_like(ids, dtype=mx.bool_)
-        predicted = []
+        branches = 2 if cfg_weight > 0 else 1
+        predicted = [[] for _ in range(self.scores.shape[0] // branches)]
         for i in range(limit):
-            logits = self.scores[0]
+            logits = self.scores[::branches]
             if cfg_weight > 0:
-                logits = logits + cfg_weight * (logits - self.scores[1])
+                logits = logits + cfg_weight * (logits - self.scores[1::2])
             legal = ids < hp.start_speech_token
             if i:
                 legal = legal | (ids == hp.stop_speech_token)
@@ -123,19 +166,22 @@ class MLXSession:
             logits = mx.where(seen, adjusted, logits)
             if temperature:
                 probs = mx.softmax(logits / temperature)
-                probs = mx.where(probs < min_p * mx.max(probs), 0, probs)
+                probs = mx.where(probs < min_p * mx.max(probs, axis=-1, keepdims=True), 0, probs)
                 # Exponential race, like torch.multinomial with one sample.
                 # Draw once per step from the same seeded CPU RNG as before.
-                noise = torch.empty(logits.size, dtype=torch.float32, device="cpu").exponential_()
-                token = mx.argmax(probs / mx.array(noise.numpy()))
+                noise = torch.empty(logits.shape, dtype=torch.float32, device="cpu").exponential_()
+                token = mx.argmax(probs / mx.array(noise.numpy()), axis=-1)
             else:
-                token = mx.argmax(logits)
-            seen = seen | (ids == token)
+                token = mx.argmax(logits, axis=-1)
+            seen = seen | (ids == token[:, None])
             mx.async_eval(token, seen)
             if i + 1 < limit:
-                self.step(token, i + 1)
+                step_tokens = mx.repeat(token, branches) if branches > 1 and len(predicted) > 1 else token
+                self.step(step_tokens, i + 1)
                 mx.async_eval(self.scores)
-            predicted.append(token.item())
-            if predicted[-1] == hp.stop_speech_token:
+            for row, value in zip(predicted, token.tolist()):
+                if not row or row[-1] != hp.stop_speech_token:
+                    row.append(value)
+            if all(row[-1] == hp.stop_speech_token for row in predicted):
                 break
-        return torch.tensor([predicted], dtype=torch.long)
+        return [torch.tensor(row, dtype=torch.long) for row in predicted]

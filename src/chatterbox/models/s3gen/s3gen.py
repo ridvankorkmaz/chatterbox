@@ -115,6 +115,10 @@ class S3Token2Mel(torch.nn.Module):
         params = self.flow.parameters()
         return next(params).dtype
 
+    @property
+    def mlx_enabled(self):
+        return self.flow.decoder.mlx_flow is not None
+
     def enable_mlx(self, enabled=True):
         """Use MLX for the full-resolution, full-step flow solver on Apple silicon."""
         decoder = self.flow.decoder
@@ -341,6 +345,40 @@ class S3Token2Wav(S3Token2Mel):
         if cache_source is None:
             cache_source = torch.zeros(1, 1, 0).to(device=self.device, dtype=self.dtype)
         return self.mel2wav.inference(speech_feat=speech_feat, cache_source=cache_source)
+
+    @torch.inference_mode()
+    def inference_batch(self, sequences, ref_dict):
+        """Render one waveform per same-speaker sequence, in input order."""
+        if not self.mlx_enabled:
+            return [self.inference(row.to(self.device), ref_dict=ref_dict)[0] for row in sequences]
+
+        # Attention memory grows quadratically with the longest row. Sort
+        # after T3 to minimize padding, then restore the original order.
+        pending = sorted(range(len(sequences)), key=lambda i: len(sequences[i]), reverse=True)
+        waves = [None] * len(sequences)
+        prompt = ref_dict["prompt_token"].shape[-1]
+        while pending:
+            longest = len(sequences[pending[0]])
+            frames = self.flow.token_mel_ratio * (prompt + longest)
+            size = 2 if frames <= 1600 else 1
+            indices = pending[:size]
+            del pending[:size]
+            if len(indices) == 1:
+                i = indices[0]
+                waves[i] = self.inference(sequences[i].to(self.device), ref_dict=ref_dict)[0]
+                continue
+            rows = [sequences[i].cpu() for i in indices]
+            lengths = torch.tensor([len(row) for row in rows], device=self.device)
+            tokens = torch.nn.utils.rnn.pad_sequence(rows, batch_first=True).to(self.device)
+            mels = self.flow_inference(
+                tokens, ref_dict=ref_dict, speech_token_lens=lengths, finalize=True,
+            ).cpu()
+            for i, mel in zip(indices, mels):
+                valid = len(sequences[i]) * self.flow.token_mel_ratio
+                wave, _ = self.hift_inference(mel[None, :, :valid].to(self.device))
+                wave[:, :len(self.trim_fade)] *= self.trim_fade
+                waves[i] = wave
+        return waves
 
     @torch.inference_mode()
     def inference(

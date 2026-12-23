@@ -151,13 +151,17 @@ class ResBlock(torch.nn.Module):
             for _ in range(len(self.convs2))
         ])
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, mask=None) -> torch.Tensor:
         for idx in range(len(self.convs1)):
             xt = self.activations1[idx](x)
             xt = self.convs1[idx](xt)
+            if mask is not None:
+                xt = xt * mask
             xt = self.activations2[idx](xt)
             xt = self.convs2[idx](xt)
             x = xt + x
+            if mask is not None:
+                x = x * mask
         return x
 
     def remove_weight_norm(self):
@@ -198,7 +202,7 @@ class SineGen(torch.nn.Module):
         return uv
 
     @torch.no_grad()
-    def forward(self, f0):
+    def forward(self, f0, samples=None):
         """
         :param f0: [B, 1, sample_len], Hz
         :return: [B, 1, sample_len]
@@ -223,7 +227,14 @@ class SineGen(torch.nn.Module):
         #        std = self.sine_amp/3 -> max value ~ self.sine_amp
         # .       for voiced regions is self.noise_std
         noise_amp = uv * self.noise_std + (1 - uv) * self.sine_amp / 3
-        noise = noise_amp * torch.randn_like(sine_waves)
+        if samples is None:
+            noise = torch.randn_like(sine_waves)
+        else:
+            # Keep the original RNG layout for the individual harmonics.
+            shape = (*sine_waves.shape[:-1], samples)
+            noise = torch.randn(shape, dtype=sine_waves.dtype, device=sine_waves.device)
+            noise = F.pad(noise.cpu(), (0, f0.size(-1) - samples)).to(f0.device)
+        noise = noise_amp * noise
 
         # first: set the unvoiced part to 0 by uv
         # then: additive noise
@@ -264,7 +275,7 @@ class SourceModuleHnNSF(torch.nn.Module):
         self.l_linear = torch.nn.Linear(harmonic_num + 1, 1)
         self.l_tanh = torch.nn.Tanh()
 
-    def forward(self, x):
+    def forward(self, x, samples=None):
         """
         Sine_source, noise_source = SourceModuleHnNSF(F0_sampled)
         F0_sampled (batchsize, length, 1)
@@ -273,7 +284,7 @@ class SourceModuleHnNSF(torch.nn.Module):
         """
         # source for harmonic branch
         with torch.no_grad():
-            sine_wavs, uv, _ = self.l_sin_gen(x.transpose(1, 2))
+            sine_wavs, uv, _ = self.l_sin_gen(x.transpose(1, 2), samples)
             sine_wavs = sine_wavs.transpose(1, 2)
             uv = uv.transpose(1, 2)
         sine_merge = self.l_tanh(self.l_linear(sine_wavs))
@@ -409,36 +420,53 @@ class HiFTGenerator(nn.Module):
                                         self.istft_params["n_fft"], window=self.stft_window.to(magnitude.device))
         return inverse_transform
 
-    def decode(self, x: torch.Tensor, s: torch.Tensor = torch.zeros(1, 1, 0)) -> torch.Tensor:
-        s_stft_real, s_stft_imag = self._stft(s.squeeze(1))
-        s_stft = torch.cat([s_stft_real, s_stft_imag], dim=1)
+    def decode(self, x: torch.Tensor, s: torch.Tensor = torch.zeros(1, 1, 0), frames=None) -> torch.Tensor:
+        def mask_for(tensor, valid):
+            if frames is None:
+                return None
+            return (torch.arange(tensor.size(-1)) < valid).to(tensor.device)
+
+        length = frames if frames is not None else x.size(-1)
+        if frames is not None:
+            factor = int(self.f0_upsamp.scale_factor) // self.istft_params["hop_len"]
+            # Run the small FFTs at the true length on CPU. Both reflection
+            # padding and overlap-add normalization depend on the endpoint.
+            samples = length * factor * self.istft_params["hop_len"]
+            s = s.cpu()[..., :samples].float()
+        real, imag = self._stft(s.squeeze(1))
+        s_stft = torch.cat([real, imag], dim=1)
+        if frames is not None:
+            s_stft = F.pad(s_stft, (0, (x.size(-1) - length) * factor)).to(x)
 
         x = self.conv_pre(x)
+        if frames is not None:
+            x = x * mask_for(x, length)
         for i in range(self.num_upsamples):
-            x = F.leaky_relu(x, self.lrelu_slope)
-            x = self.ups[i](x)
-
+            x = self.ups[i](F.leaky_relu(x, self.lrelu_slope))
+            length *= self.ups[i].stride[0]
             if i == self.num_upsamples - 1:
                 x = self.reflection_pad(x)
+                length += 1
 
-            # fusion
+            mask = mask_for(x, length)
             si = self.source_downs[i](s_stft)
-            si = self.source_resblocks[i](si)
-            x = x + si
-
+            if mask is not None:
+                si = si * mask
+                x = x * mask
+            x = x + self.source_resblocks[i](si, mask)
             xs = None
             for j in range(self.num_kernels):
-                if xs is None:
-                    xs = self.resblocks[i * self.num_kernels + j](x)
-                else:
-                    xs += self.resblocks[i * self.num_kernels + j](x)
+                branch = self.resblocks[i * self.num_kernels + j](x, mask)
+                xs = branch if xs is None else xs + branch
             x = xs / self.num_kernels
 
-        x = F.leaky_relu(x)
-        x = self.conv_post(x)
+        x = self.conv_post(F.leaky_relu(x))
         magnitude = torch.exp(x[:, :self.istft_params["n_fft"] // 2 + 1, :])
         phase = torch.sin(x[:, self.istft_params["n_fft"] // 2 + 1:, :])  # actually, sin is redundancy
 
+        if frames is not None:
+            magnitude = magnitude.cpu()[..., :length].float()
+            phase = phase.cpu()[..., :length].float()
         x = self._istft(magnitude, phase)
         x = torch.clamp(x, -self.audio_limit, self.audio_limit)
         return x
@@ -461,14 +489,19 @@ class HiFTGenerator(nn.Module):
 
     @torch.inference_mode()
     def inference(self, speech_feat: torch.Tensor, cache_source: torch.Tensor = torch.zeros(1, 1, 0)) -> torch.Tensor:
-        # mel->f0
-        f0 = self.f0_predictor(speech_feat)
-        # f0->source
-        s = self.f0_upsamp(f0[:, None]).transpose(1, 2)  # bs,n,t
-        s, _, _ = self.m_source(s)
+        # MPS retains compiled graphs for each convolution/FFT shape. Keep
+        # those shapes bounded and mask at every non-causal layer boundary.
+        frames = samples = mask = None
+        if speech_feat.device.type == "mps" and not cache_source.size(2):
+            frames = speech_feat.size(-1)
+            samples = frames * int(self.f0_upsamp.scale_factor)
+            speech_feat = F.pad(speech_feat.cpu(), (0, -frames % 64)).to(speech_feat.device)
+            mask = (torch.arange(speech_feat.size(-1)) < frames).to(speech_feat.device)
+        f0 = self.f0_predictor(speech_feat) if mask is None else self.f0_predictor(speech_feat, mask)
+        s = self.f0_upsamp(f0[:, None]).transpose(1, 2)
+        s, _, _ = self.m_source(s, samples)
         s = s.transpose(1, 2)
-        # use cache_source to avoid glitch
         if cache_source.shape[2] != 0:
             s[:, :, :cache_source.shape[2]] = cache_source
-        generated_speech = self.decode(x=speech_feat, s=s)
-        return generated_speech, s
+        generated_speech = self.decode(x=speech_feat, s=s, frames=frames)
+        return generated_speech.to(s.device), s[..., :samples]

@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+from itertools import islice
 from pathlib import Path
 import os
 
@@ -298,6 +299,32 @@ class ChatterboxMultilingualTTS:
         top_p=1.0,
     ):
         """Return audio and total text and speech token counts across all chunks."""
+        return self.generate_batch(
+            [text], language_id, audio_prompt_path=audio_prompt_path, exaggeration=exaggeration,
+            cfg_weight=cfg_weight, temperature=temperature, repetition_penalty=repetition_penalty,
+            min_p=min_p, top_p=top_p, batch_size=1,
+        )[0]
+
+    @torch.no_grad()
+    def generate_batch(
+        self, texts, language_id, *, audio_prompt_path=None, exaggeration=0.5,
+        cfg_weight=0.5, temperature=0.8, repetition_penalty=1.2, min_p=0.05,
+        top_p=1.0, batch_size=4, parallel_s3gen=True,
+    ):
+        """Return one (waveform, text count, speech count) per text, in order.
+
+        Use small groups of similar-length passages with the same voice.
+        MLX batches T3 when top_p is 1. With MLX S3Gen enabled, the
+        acoustic model also batches compatible lengths in pairs. Set
+        parallel_s3gen=False to render speech tokens one passage at a time.
+        """
+        if isinstance(texts, str):
+            raise TypeError("Pass a sequence of texts or call generate for one string")
+        if not isinstance(batch_size, int) or not 1 <= batch_size <= 12:
+            raise ValueError("batch_size must be between 1 and 12")
+        texts = list(texts)
+        if not texts:
+            return []
         # Validate language_id
         if language_id and language_id.lower() not in SUPPORTED_LANGUAGES:
             supported_langs = ", ".join(SUPPORTED_LANGUAGES.keys())
@@ -316,52 +343,42 @@ class ChatterboxMultilingualTTS:
                 punc_norm(chunk), language_id=language_id.lower() if language_id else None
             )
 
-        audio = []
-        total_text_tokens = total_speech_tokens = 0
-        for tokens in text_chunks(text, encode, self.t3.hp.max_text_tokens):
-            wav, num_text_tokens, num_speech_tokens = self._generate_chunk(
-                tokens.to(self.device), conds, temperature=temperature, cfg_weight=cfg_weight,
-                repetition_penalty=repetition_penalty, min_p=min_p, top_p=top_p,
-            )
-            audio.append(wav)
-            total_text_tokens += num_text_tokens
-            total_speech_tokens += num_speech_tokens
-        return torch.cat(audio, dim=-1), total_text_tokens, total_speech_tokens
+        hp = self.t3.hp
 
-    def _generate_chunk(self, text_tokens, conds, **sampling):
-        sot = self.t3.hp.start_text_token
-        eot = self.t3.hp.stop_text_token
-        text_tokens = F.pad(text_tokens, (1, 0), value=sot)
-        text_tokens = F.pad(text_tokens, (0, 1), value=eot)
+        def chunks():
+            for index, text in enumerate(texts):
+                for tokens in text_chunks(text, encode, hp.max_text_tokens):
+                    tokens = F.pad(tokens, (1, 0), value=hp.start_text_token)
+                    yield index, F.pad(tokens, (0, 1), value=hp.stop_text_token)
 
-        with torch.inference_mode():
-            speech_tokens = self.t3.inference(
-                t3_cond=conds.t3,
-                text_tokens=text_tokens,
-                max_new_tokens=1000,  # TODO: use the value in config
-                **sampling,
-            )
-            # Extract only the conditional batch.
-            speech_tokens = speech_tokens[0]
-
-            # TODO: output becomes 1D
-            speech_tokens = drop_invalid_tokens(speech_tokens)
-            speech_tokens = speech_tokens.to(self.device)
-
-            wav, _ = self.s3gen.inference(
-                speech_tokens=speech_tokens,
-                ref_dict=conds.gen,
-            )
-            wav = wav.squeeze(0).detach().cpu().numpy()
-
-            # Drop the final speech token's audio: it is emitted just before
-            # EOS with degraded attention and decodes to ~40 ms of noise.
-            n_tokens = int(speech_tokens.shape[-1])
-            st_len = max(1, n_tokens - 1)
-            wav = wav[: st_len * (S3GEN_SR // S3_TOKEN_RATE)]
-
-            # watermarked_wav = self.watermarker.apply_watermark(wav, sample_rate=self.sr) # rid1
-        num_text_tokens = text_tokens.shape[-1] # rid1
-        num_speech_tokens = len(speech_tokens) # rid1
-        # return torch.from_numpy(watermarked_wav).unsqueeze(0) # rid1
-        return torch.from_numpy(wav).unsqueeze(0), num_text_tokens, num_speech_tokens # rid1
+        sampling = dict(
+            max_new_tokens=1000, temperature=temperature, cfg_weight=cfg_weight,
+            repetition_penalty=repetition_penalty, min_p=min_p,
+        )
+        audio = [[] for _ in texts]
+        text_counts = [0] * len(texts)
+        speech_counts = [0] * len(texts)
+        pending = chunks()
+        if top_p != 1.0 or not self.t3.mlx_enabled:
+            batch_size = 1
+        while group := list(islice(pending, batch_size)):
+            if len(group) == 1:
+                rows = self.t3.inference(
+                    t3_cond=conds.t3, text_tokens=group[0][1], top_p=top_p, **sampling,
+                )
+            else:
+                rows = self.t3.inference_batch(conds.t3, [tokens for _, tokens in group], **sampling)
+            sequences = [drop_invalid_tokens(row.cpu()) for row in rows]
+            if len(sequences) > 1 and parallel_s3gen and self.s3gen.mlx_enabled:
+                waves = self.s3gen.inference_batch(sequences, ref_dict=conds.gen)
+            else:
+                waves = [self.s3gen.inference(speech_tokens=seq.to(self.device), ref_dict=conds.gen)[0]
+                         for seq in sequences]
+            for (index, tokens), speech, wav in zip(group, sequences, waves, strict=True):
+                # The last speech token before EOS can contain ~40 ms of noise.
+                samples = max(1, len(speech) - 1) * (S3GEN_SR // S3_TOKEN_RATE)
+                audio[index].append(wav.cpu()[..., :samples])
+                text_counts[index] += tokens.shape[-1]
+                speech_counts[index] += len(speech)
+        return [(torch.cat(parts, dim=-1), nt, ns)
+                for parts, nt, ns in zip(audio, text_counts, speech_counts)]

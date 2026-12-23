@@ -167,3 +167,50 @@ def test_mlx_sampling_controls_and_eos(model, temperature):
     # Guidance suppresses 4, then repetition penalty moves 7 below 8.
     result = session.generate(model.hp, 5, 0.5, 1.2, temperature, 0.05)
     assert result.tolist() == [[7, 8, 6562]]
+
+
+@pytest.mark.skipif(not torch.backends.mps.is_available(), reason="requires Apple silicon")
+@pytest.mark.parametrize("cfg", [0, 0.5])
+@torch.inference_mode()
+def test_mlx_left_padded_prompts_match_individual_logits(model, cfg):
+    mx = pytest.importorskip("mlx.core")
+    model.to("mps").enable_mlx()
+    decoder = model._mlx_decoder
+    cond = T3Cond(speaker_emb=torch.zeros(1, 256), emotion_adv=torch.zeros(1, 1, 1)).to(device="mps")
+    texts = [torch.tensor([[255, 42, 0]]), torch.tensor([[255, 39, 38, 22, 0]])]
+    batch = decoder.prompt(model.prepare_conditioning(cond), texts, cfg)
+    branches = 2 if cfg else 1
+    singles = []
+    for text in texts:
+        bos = torch.full((branches, 1), model.hp.start_speech_token, device="mps")
+        prompt, _ = model.prepare_input_embeds(
+            t3_cond=cond, text_tokens=text.to("mps").expand(branches, -1),
+            speech_tokens=bos, cfg_weight=cfg,
+        )
+        singles.append(decoder.start(torch.cat([prompt, prompt[:, -1:]], dim=1)))
+    for step in range(3):
+        expected = torch.cat([s.logits for s in singles])
+        torch.testing.assert_close(batch.logits, expected, atol=0.005, rtol=0.005)
+        tokens = [4 + step, 11 + step]
+        batch.step(mx.repeat(mx.array(tokens), branches), step + 1)
+        for session, token in zip(singles, tokens):
+            session.step(token, step + 1)
+
+
+@pytest.mark.skipif(not torch.backends.mps.is_available(), reason="requires Apple silicon")
+def test_mlx_batch_stops_each_row_at_its_own_eos(model):
+    mx = pytest.importorskip("mlx.core")
+    from chatterbox.models.t3.inference.mlx_backend import MLXSession
+
+    session = MLXSession.__new__(MLXSession)
+
+    def step(token, position):
+        scores = torch.full((4, 8194), -100.)
+        scores[:2, [4, 6562, 5][position]] = 100
+        scores[2:, [7, 8, 6562][position]] = 100
+        session.scores = mx.array(scores.numpy())
+
+    session.step = step
+    step(None, 0)
+    rows = session.generate_many(model.hp, 3, 0.5, 1.2, 0, 0.05)
+    assert [row.tolist() for row in rows] == [[4, 6562], [7, 8, 6562]]

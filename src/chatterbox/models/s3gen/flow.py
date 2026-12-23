@@ -157,38 +157,52 @@ class CausalMaskedDiffWithXvec(torch.nn.Module):
         prompt_feat_len = _repeat_batch_dim(prompt_feat_len, B, ndim=1)  # (B,) or None
         embedding = _repeat_batch_dim(embedding, B, ndim=2)  # (B, emb_dim)
 
-        # concat text and prompt_text
-        token, token_len = torch.concat([prompt_token, token], dim=1), prompt_token_len + token_len
-        mask = (~make_pad_mask(token_len)).unsqueeze(-1).to(embedding)
+        # MPS caches graphs by input shape. Use a small set of encoder
+        # lengths, then remove padding before the diffusion solver sees it.
+        length = prompt_token.size(1) + token.size(1)
+        mlx = getattr(self.decoder, "mlx_flow", None) is not None
+        if token.device.type == "mps" and finalize and (B == 1 or mlx):
+            ids = torch.cat([prompt_token.cpu(), token.cpu()], dim=1).long()
+            token = F.pad(ids, (0, -length % 64)).to(token.device)
+        else:
+            token = torch.cat([prompt_token, token], dim=1)
+        token_len = prompt_token_len + token_len
+        mask = (~make_pad_mask(token_len, token.size(1))).unsqueeze(-1).to(embedding)
 
         if (token >= self.vocab_size).any():
             logger.error(f"{token.max()}>{self.vocab_size}\n out-of-range special tokens found in flow, fix inputs!")
         token = self.input_embedding(token.long()) * mask
 
-        # text encode
         h, h_masks = self.encoder(token, token_len)
+        h = self.encoder_proj(h)
+        # Assemble variable-length MLX inputs on CPU, avoiding per-length
+        # MPS graphs for the projection, mask and reference concatenation.
+        if finalize and mlx:
+            h, h_masks, prompt_feat = h.cpu(), h_masks.cpu(), prompt_feat.cpu()
+        if token.size(1) != length:
+            h = h[:, :length * self.token_mel_ratio]
+            h_masks = h_masks[..., :length * self.token_mel_ratio]
         if finalize is False:
             h = h[:, :-self.pre_lookahead_len * self.token_mel_ratio]
 
         h_lengths = h_masks.sum(dim=-1).squeeze(dim=-1)
         mel_len1, mel_len2 = prompt_feat.shape[1], h.shape[1] - prompt_feat.shape[1]
-        h = self.encoder_proj(h)
 
         # # get conditions
-        conds = torch.zeros([B, mel_len1 + mel_len2, self.output_size], device=token.device).to(h.dtype)
+        conds = h.new_zeros([B, mel_len1 + mel_len2, self.output_size])
         conds[:, :mel_len1] = prompt_feat
         conds = conds.transpose(1, 2)
 
-        mask = (~make_pad_mask(h_lengths)).unsqueeze(1).to(h)
+        mask = (~make_pad_mask(h_lengths, h.size(1))).unsqueeze(1).to(h)
 
         if mask.shape[0] != B:
             mask = mask.repeat(B, 1, 1)
 
         feat, _ = self.decoder(
-            mu=h.transpose(1, 2).contiguous(),
-            mask=mask,
+            mu=h.transpose(1, 2).contiguous().to(token.device),
+            mask=mask.to(token.device),
             spks=embedding,
-            cond=conds,
+            cond=conds.to(token.device),
             n_timesteps=n_timesteps,
             noised_mels=noised_mels,
             meanflow=meanflow,

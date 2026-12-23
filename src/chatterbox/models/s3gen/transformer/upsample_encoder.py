@@ -277,7 +277,9 @@ class UpsampleConformerEncoder(torch.nn.Module):
                                               self.static_chunk_size,
                                               num_decoding_left_chunks)
         # lookahead + conformer encoder
-        xs = self.pre_lookahead_layer(xs)
+        # The input projection adds a bias at padded positions. The lookahead
+        # convolution must see the same zero boundary as an unpadded request.
+        xs = self.pre_lookahead_layer(xs * masks.transpose(1, 2))
         xs = self.forward_layers(xs, chunk_masks, pos_emb, mask_pad)
 
         # upsample + conformer encoder

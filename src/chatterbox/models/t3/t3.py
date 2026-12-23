@@ -99,6 +99,10 @@ class T3(nn.Module):
         self._mlx_decoder = MLXDecoder(self)
 
     @property
+    def mlx_enabled(self):
+        return self._mlx_decoder is not None
+
+    @property
     def device(self):
         return self.speech_head.weight.device
 
@@ -245,6 +249,26 @@ class T3(nn.Module):
         return loss_text, loss_speech
 
     @torch.inference_mode()
+    def inference_batch(self, t3_cond, texts, *, max_new_tokens=None, temperature=0.8,
+                        min_p=0.05, repetition_penalty=1.2, cfg_weight=0.5):
+        """Decode independent texts with shared speaker conditioning on MLX."""
+        if self._mlx_decoder is None:
+            raise ValueError("Enable MLX for batched T3 decoding")
+        limit = self.hp.max_speech_tokens if max_new_tokens is None else max_new_tokens
+        if limit < 1 or temperature < 0:
+            raise ValueError("max_new_tokens must be positive and temperature nonnegative")
+        if not 0 <= min_p <= 1 or repetition_penalty <= 0:
+            raise ValueError("min_p must be in [0, 1] and repetition_penalty must be positive")
+        if not texts:
+            return []
+        for text in texts:
+            if torch.atleast_2d(text).size(0) != 1:
+                raise ValueError("Each batch item must be one text sequence")
+            _ensure_BOT_EOT(torch.atleast_2d(text.cpu()), self.hp)
+        session = self._mlx_decoder.prompt(self.prepare_conditioning(t3_cond), texts, cfg_weight)
+        return session.generate_many(self.hp, limit, cfg_weight, float(repetition_penalty), temperature, min_p)
+
+    @torch.inference_mode()
     def inference(
         self,
         *,
@@ -273,6 +297,13 @@ class T3(nn.Module):
         """
         # Validate / sanitize inputs
         assert prepend_prompt_speech_tokens is None, "not implemented"
+        if (self._mlx_decoder is not None and initial_speech_tokens is None
+                and top_p == 1.0 and torch.atleast_2d(text_tokens).size(0) == 1):
+            return self.inference_batch(
+                t3_cond, [text_tokens], max_new_tokens=max_new_tokens,
+                temperature=temperature if do_sample else 0, min_p=min_p,
+                repetition_penalty=repetition_penalty, cfg_weight=cfg_weight,
+            )[0].unsqueeze(0).to(self.device)
         text_tokens = torch.atleast_2d(text_tokens).to(dtype=torch.long, device=self.device)
         _ensure_BOT_EOT(text_tokens, self.hp)
         if cfg_weight > 0 and text_tokens.size(0) == 1:

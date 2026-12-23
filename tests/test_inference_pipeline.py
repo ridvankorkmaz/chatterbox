@@ -160,3 +160,49 @@ def test_one_off_exaggeration_preserves_prepared_conditioning():
     assert current.t3.emotion_adv.item() == pytest.approx(0.9)
     assert default.t3.emotion_adv.item() == 0.5
     assert default.t3.cond_prompt_speech_emb is None
+
+
+def test_multilingual_batch_chunk_order_and_fallback():
+    model = mtl_tts.ChatterboxMultilingualTTS.__new__(mtl_tts.ChatterboxMultilingualTTS)
+    model.device = "cpu"
+    model.conds = voice(1)
+    model.t3 = Mock(mlx_enabled=True, hp=SimpleNamespace(
+        max_text_tokens=2048, start_text_token=255, stop_text_token=0,
+    ))
+    model.tokenizer = Mock()
+    model.tokenizer.text_to_tokens.return_value = torch.tensor([[42]])
+    model.t3.inference_batch.return_value = [torch.tensor([7, 6562]), torch.tensor([8, 9, 6562])]
+    model.t3.inference.return_value = torch.tensor([[10, 6562]])
+    model.s3gen = Mock()
+    model.s3gen.inference.side_effect = lambda speech_tokens, ref_dict: (
+        torch.full((1, 3), speech_tokens[0].item()), None,
+    )
+    model.s3gen.inference_batch.side_effect = lambda sequences, ref_dict: [
+        torch.full((1, 3), row[0].item()) for row in sequences
+    ]
+    out = model.generate_batch(["First.", "a" * 301], "tr", batch_size=2)
+    assert [(w.tolist(), nt, ns) for w, nt, ns in out] == [
+        ([[7, 7, 7]], 3, 1), ([[8, 8, 8, 10, 10, 10]], 6, 3),
+    ]
+    assert not out[0][0].is_inference()
+    assert model.generate_batch([], "tr") == []
+    model.generate_batch(["First.", "Second."], "tr", top_p=0.9)
+    model.t3.mlx_enabled = False
+    model.generate_batch(["First.", "Second."], "tr")
+    model.s3gen.inference_batch.assert_called_once()
+    assert model.t3.inference_batch.call_count == 1
+    assert model.t3.inference.call_count == 5
+    with pytest.raises(ValueError, match="batch_size"):
+        model.generate_batch(["First."], "tr", batch_size=0)
+
+    model.t3.mlx_enabled = True
+    model.t3.inference_batch.return_value = [torch.tensor([i, 6562]) for i in range(12)]
+    dozen = [str(i) for i in range(12)]
+    out = model.generate_batch(dozen, "tr", batch_size=12)
+    assert [w[0, 0].item() for w, _, _ in out] == list(range(12))
+    model.generate_batch(dozen, "tr", batch_size=12, parallel_s3gen=False)
+    model.s3gen.mlx_enabled = False
+    model.generate_batch(dozen, "tr", batch_size=12)
+    assert model.s3gen.inference_batch.call_count == 2
+    with pytest.raises(ValueError, match="batch_size"):
+        model.generate_batch(dozen, "tr", batch_size=13)

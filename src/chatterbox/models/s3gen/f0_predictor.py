@@ -49,7 +49,10 @@ class ConvRNNF0Predictor(nn.Module):
         )
         self.classifier = nn.Linear(in_features=cond_channels, out_features=self.num_class)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        x = self.condnet(x)
+    def forward(self, x: torch.Tensor, mask=None) -> torch.Tensor:
+        for layer in self.condnet:
+            x = layer(x)
+            if mask is not None and isinstance(layer, nn.ELU):
+                x = x * mask
         x = x.transpose(1, 2)
         return torch.abs(self.classifier(x).squeeze(-1))
